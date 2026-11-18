@@ -1,0 +1,28 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# local data (rebuildable from Anki)
+data/
+*.sqlite
+*.sqlite3
+*.db
+
+# generated audio cache
+media_cache/
+
+.DS_Store
+
+# Claude Code local settings
+.claude/settings.local.json*
