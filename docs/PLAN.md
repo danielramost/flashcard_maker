@@ -105,7 +105,9 @@ Audio is stored via AnkiConnect `storeMediaFile`; filenames derived from a hash 
 0. **Scaffold** (DONE, verified live against Anki) — uv project (Python 3.14, src layout),
    stdlib AnkiConnect client, SQLite mirror of managed decks (`MANAGED_DECKS` env var),
    `flashcard-maker migrate|sync|status` CLI, constant-memory streaming sync, pytest + ruff.
-0b. **TTS research spike** — shortlist, sample, blind listen, decide.
+0b. **TTS decision** (DONE) — research in `docs/tts-research.md`; decided to use HyperTTS
+   (manual batch generation inside Anki) to keep the project simple. Revisit a
+   programmatic provider (Azure first) only if the manual step becomes a burden.
 1. **Zahlen pilot** — number->German converter, `Zahlen` note type + 2 templates,
    audio generation, dry-run, push, idempotence test.
 2. **Generic bulk import** — CSV/text + dedup report + push, any deck/note type.
@@ -116,6 +118,16 @@ Audio is stored via AnkiConnect `storeMediaFile`; filenames derived from a hash 
 6. **Updating existing cards.**
 
 ## Decisions
+- AnkiConnect: use the **v1 JSON-RPC API** (`POST {base}/api/v1`; string ids; paged
+  `notes.search` + `notes.getMany`, batch limit 100; `notes.createMany`, `noteTypes.create`,
+  `media.store`). The legacy action API (`version: 6`) is not used. `ANKICONNECT_URL` is the
+  base URL; the client appends `/api/v1`. Methods/limits are discoverable via `api.describe`.
+- Audio: **HyperTTS, run manually in Anki's browser** on selected notes. HyperTTS keeps no
+  per-note state: a note "has audio" only if its target field contains a `[sound:hypertts-<sha224>.mp3]`
+  tag (hash of text + voice + options, doubling as a file cache in the add-on's user_files).
+  Its batch always processes exactly the notes selected and, by default, replaces existing sound
+  tags. So this tool creates notes with an **empty `Sound` field plus a tag (e.g. `needs-audio`)**,
+  and the user selects `tag:needs-audio` (or `Sound:` empty) in the browser and runs the batch.
 - Tense/mood, modal and negation are part of the uniqueness key.
 - Existing notes in `German Active Recall` (and the other test decks) are **ignored**
   by the tool; we start fresh with new decks. The user may delete them. Existing note

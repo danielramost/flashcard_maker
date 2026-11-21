@@ -6,11 +6,10 @@ normally provided through the project's `.env` file (see `.env.example`).
 """
 
 from collections.abc import Mapping
-from typing import Self
-
 import dataclasses
 import os
 import pathlib
+from typing import Self
 
 import dotenv
 

@@ -5,20 +5,16 @@ from flashcard_maker import sync
 
 class FakeClient:
     def __init__(self, decks):
-        self.decks = decks  # deck name -> list of notesInfo dicts
+        self.decks = decks  # deck name -> list of Note
         self.queries = []
 
     def deck_names(self):
         return list(self.decks)
 
-    def find_notes(self, query):
+    def iter_notes(self, query):
         self.queries.append(query)
         deck = query.removeprefix('"deck:').removesuffix('"')
-        return [n["noteId"] for n in self.decks[deck]]
-
-    def iter_notes_info(self, ids):
-        by_id = {n["noteId"]: n for ns in self.decks.values() for n in ns}
-        return (by_id[i] for i in ids)
+        return iter(self.decks[deck])
 
 
 def test_sync_only_touches_requested_decks(store):

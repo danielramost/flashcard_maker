@@ -33,9 +33,8 @@ def sync_decks(
 ) -> list[DeckSyncResult]:
     """Mirrors each deck from Anki into the database.
 
-    Notes are streamed from AnkiConnect batch by batch straight into SQLite, so
-    memory use does not grow with deck size (only the list of note ids, a few
-    bytes each, is held).
+    Notes are streamed from AnkiConnect page by page straight into SQLite, so
+    memory use does not grow with deck size.
 
     Args:
         client: AnkiConnect client.
@@ -55,8 +54,7 @@ def sync_decks(
             _, removed = db.replace_deck(deck, (), normalize.normalize, now)
             results.append(DeckSyncResult(deck, 0, removed, missing=True))
             continue
-        note_ids = client.find_notes(anki_client.deck_query(deck))
-        notes = client.iter_notes_info(note_ids)
+        notes = client.iter_notes(anki_client.deck_query(deck))
         upserted, removed = db.replace_deck(
             deck, notes, normalize.normalize, now
         )

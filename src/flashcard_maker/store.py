@@ -11,9 +11,9 @@ import contextlib
 import json
 import pathlib
 import sqlite3
-from typing import Any
 import uuid
 
+from flashcard_maker import notes as notes_lib
 from flashcard_maker import schema
 
 
@@ -111,7 +111,7 @@ class Store:
     def replace_deck(
         self,
         deck: str,
-        notes: Iterable[dict[str, Any]],
+        notes: Iterable[notes_lib.Note],
         normalizer: Callable[[str], str],
         synced_at: str,
     ) -> tuple[int, int]:
@@ -125,7 +125,7 @@ class Store:
 
         Args:
             deck: The managed deck being mirrored.
-            notes: AnkiConnect `notesInfo` dicts for every note in the deck.
+            notes: Every note in the deck.
             normalizer: Function producing the normalized form of a field.
             synced_at: Timestamp recorded on each upserted note.
 
@@ -152,12 +152,12 @@ class Store:
     def _upsert_note(
         self,
         deck: str,
-        note: dict[str, Any],
+        note: notes_lib.Note,
         normalizer: Callable[[str], str],
         synced_at: str,
         run_id: str,
     ) -> None:
-        note_id = note["noteId"]
+        note_id = note.note_id
         self._conn.execute(
             "INSERT INTO notes(note_id, model, tags, mod, synced_at) "
             "VALUES (?, ?, ?, ?, ?) "
@@ -166,9 +166,9 @@ class Store:
             "synced_at = excluded.synced_at",
             (
                 note_id,
-                note["modelName"],
-                json.dumps(note["tags"]),
-                note["mod"],
+                note.model,
+                json.dumps(list(note.tags)),
+                note.modified_epoch,
                 synced_at,
             ),
         )
@@ -186,8 +186,8 @@ class Store:
             "INSERT INTO note_fields(note_id, name, value, norm) "
             "VALUES (?, ?, ?, ?)",
             [
-                (note_id, name, field["value"], normalizer(field["value"]))
-                for name, field in note["fields"].items()
+                (note_id, name, value, normalizer(value))
+                for name, value in note.fields.items()
             ],
         )
 

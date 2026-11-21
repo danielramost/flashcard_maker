@@ -1,12 +1,20 @@
-"""Synchronous AnkiConnect (API v6) client built on httpx."""
+"""Synchronous client for the AnkiConnect v1 JSON-RPC API, built on httpx."""
 
 from collections.abc import Iterator
-from typing import Any, Self
+import datetime
+import itertools
+from typing import Any
+from typing import Self
 
 import httpx
 
-API_VERSION = 6
-DEFAULT_NOTES_BATCH_SIZE = 500
+from flashcard_maker import notes
+
+API_PATH = "/api/v1"
+# `notes.getMany` and transport batches are capped at 100 items per request
+# (`limits.maxBatchItems` in `api.describe`); one search page feeds one fetch.
+DEFAULT_PAGE_SIZE = 100
+_NOT_FOUND_CODE = 1001
 
 
 class AnkiConnectError(RuntimeError):
@@ -14,7 +22,7 @@ class AnkiConnectError(RuntimeError):
 
 
 class AnkiClient:
-    """Talks to the AnkiConnect add-on over HTTP.
+    """Talks to the AnkiConnect add-on's v1 API over HTTP.
 
     Use as a context manager (or call `close`) to release the connection.
     """
@@ -29,12 +37,14 @@ class AnkiClient:
         """Initializes the client.
 
         Args:
-            url: AnkiConnect endpoint, e.g. `http://localhost:8765`.
+            url: AnkiConnect base URL, e.g. `http://localhost:8765`. The v1
+                path (`/api/v1`) is appended automatically.
             timeout_seconds: Timeout applied to each request.
             transport: Optional httpx transport, used to stub HTTP in tests.
         """
-        self._url = url
+        self._endpoint = url.rstrip("/") + API_PATH
         self._http = httpx.Client(timeout=timeout_seconds, transport=transport)
+        self._ids = itertools.count(1)
 
     def __enter__(self) -> Self:
         """Returns self for use in a `with` block."""
@@ -48,79 +58,120 @@ class AnkiClient:
         """Closes the underlying HTTP connection."""
         self._http.close()
 
-    def invoke(self, action: str, **params: Any) -> Any:
-        """Calls one AnkiConnect action.
+    def call(self, method: str, **params: Any) -> Any:
+        """Calls one v1 JSON-RPC method.
 
         Args:
-            action: The AnkiConnect action name, e.g. `deckNames`.
-            **params: The action's parameters.
+            method: The method name, e.g. `decks.list`.
+            **params: The method's parameters.
 
         Returns:
-            The `result` field of the response.
+            The `result` member of the response.
 
         Raises:
             AnkiConnectError: If AnkiConnect is unreachable, answers with an
-                HTTP error or malformed JSON, or reports an `error`.
+                HTTP error or a malformed or mismatched response, or reports
+                a JSON-RPC error.
         """
-        payload: dict[str, Any] = {"action": action, "version": API_VERSION}
-        if params:
-            payload["params"] = params
+        request_id = next(self._ids)
+        payload = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+            "params": params,
+        }
         try:
-            response = self._http.post(self._url, json=payload)
+            response = self._http.post(self._endpoint, json=payload)
             response.raise_for_status()
             body = response.json()
         except httpx.HTTPError as exc:
             raise AnkiConnectError(
-                f"Cannot reach AnkiConnect at {self._url} ({exc!r}). "
-                "Is Anki running with the AnkiConnect add-on?"
+                f"Cannot reach AnkiConnect at {self._endpoint} ({exc!r}). "
+                "Is Anki running with an AnkiConnect version that supports "
+                "API v1?"
             ) from exc
         except ValueError as exc:
             raise AnkiConnectError(
-                f"{action}: AnkiConnect sent invalid JSON"
+                f"{method}: AnkiConnect sent invalid JSON"
             ) from exc
-        if body.get("error") is not None:
-            raise AnkiConnectError(f"{action}: {body['error']}")
+        if not isinstance(body, dict):
+            raise AnkiConnectError(f"{method}: unexpected response {body!r}")
+        if "error" in body:
+            raise AnkiConnectError(_format_error(method, body["error"]))
+        if body.get("id") != request_id or "result" not in body:
+            raise AnkiConnectError(f"{method}: malformed response {body!r}")
         return body["result"]
 
-    def version(self) -> int:
-        """Returns the AnkiConnect API version."""
-        return self.invoke("version")
+    def api_major(self) -> int:
+        """Returns the API major version the add-on reports (1 for v1)."""
+        return self.call("api.describe")["apiMajor"]
 
     def deck_names(self) -> list[str]:
         """Returns the names of all decks."""
-        return self.invoke("deckNames")
+        return [deck["name"] for deck in self.call("decks.list")]
 
-    def find_notes(self, query: str) -> list[int]:
-        """Returns the ids of notes matching an Anki search query."""
-        return self.invoke("findNotes", query=query)
+    def iter_notes(
+        self, query: str, page_size: int = DEFAULT_PAGE_SIZE
+    ) -> Iterator[notes.Note]:
+        """Lazily yields every note matching an Anki search query.
 
-    def iter_notes_info(
-        self,
-        note_ids: list[int],
-        batch_size: int = DEFAULT_NOTES_BATCH_SIZE,
-    ) -> Iterator[dict[str, Any]]:
-        """Lazily yields note details, fetching `batch_size` notes per request.
-
-        Only one batch is held in memory at a time. Notes that no longer exist
-        (AnkiConnect returns an empty dict for them) are skipped.
+        Results are paged: each iteration fetches one page of ids with
+        `notes.search`, then that page's notes with `notes.getMany`, so only
+        one page is held in memory however large the result is. Notes deleted
+        between the search and the fetch are skipped.
 
         Args:
-            note_ids: Ids of the notes to fetch.
-            batch_size: Number of notes requested per AnkiConnect call.
+            query: Anki search syntax, e.g. `"deck:Zahlen"`.
+            page_size: Notes per request; at most 100 for `notes.getMany`.
 
         Yields:
-            One `notesInfo` dict per existing note.
+            One `Note` per matching note.
+
+        Raises:
+            AnkiConnectError: On any failure, including the collection
+                changing mid-iteration (`staleCursor`); callers should retry.
         """
-        for start in range(0, len(note_ids), batch_size):
-            batch = self.invoke(
-                "notesInfo", notes=note_ids[start : start + batch_size]
-            )
-            for note in batch:
-                if note:
-                    yield note
+        cursor: str | None = None
+        while True:
+            params: dict[str, Any] = {"query": query, "limit": page_size}
+            if cursor is not None:
+                params["cursor"] = cursor
+            page = self.call("notes.search", **params)
+            if page["ids"]:
+                yield from self._get_notes(page["ids"])
+            cursor = page["nextCursor"]
+            if cursor is None:
+                return
+
+    def _get_notes(self, ids: list[str]) -> Iterator[notes.Note]:
+        for item in self.call("notes.getMany", ids=ids)["items"]:
+            if "error" in item:
+                if item["error"].get("code") == _NOT_FOUND_CODE:
+                    continue  # Deleted since the search.
+                raise AnkiConnectError(
+                    _format_error("notes.getMany", item["error"])
+                )
+            yield _to_note(item["result"])
 
 
 def deck_query(deck: str) -> str:
     """Returns an Anki search expression matching a deck and its subdecks."""
     escaped = deck.replace("\\", "\\\\").replace('"', '\\"')
     return f'"deck:{escaped}"'
+
+
+def _to_note(raw: dict[str, Any]) -> notes.Note:
+    modified = datetime.datetime.fromisoformat(raw["modifiedAt"])
+    return notes.Note(
+        note_id=int(raw["id"]),
+        model=raw["noteType"]["name"],
+        tags=tuple(raw["tags"]),
+        modified_epoch=int(modified.timestamp()),
+        fields=raw["fields"],
+    )
+
+
+def _format_error(method: str, error: dict[str, Any]) -> str:
+    error_type = error.get("data", {}).get("type")
+    suffix = f" [{error_type}]" if error_type else ""
+    return f"{method}: {error.get('message', 'unknown error')}{suffix}"
