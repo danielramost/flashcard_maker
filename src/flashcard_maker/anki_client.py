@@ -1,7 +1,7 @@
 """Synchronous AnkiConnect (API v6) client built on httpx."""
 
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Self
 
 import httpx
 
@@ -36,7 +36,7 @@ class AnkiClient:
         self._url = url
         self._http = httpx.Client(timeout=timeout_seconds, transport=transport)
 
-    def __enter__(self) -> AnkiClient:
+    def __enter__(self) -> Self:
         """Returns self for use in a `with` block."""
         return self
 

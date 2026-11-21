@@ -6,6 +6,8 @@ normally provided through the project's `.env` file (see `.env.example`).
 """
 
 from collections.abc import Mapping
+from typing import Self
+
 import dataclasses
 import os
 import pathlib
@@ -39,7 +41,7 @@ class Config:
     managed_decks: tuple[str, ...]
 
     @classmethod
-    def from_mapping(cls, environ: Mapping[str, str]) -> Config:
+    def from_mapping(cls, environ: Mapping[str, str]) -> Self:
         """Builds a Config from a mapping such as `os.environ`.
 
         Args:
@@ -95,7 +97,7 @@ class Config:
         )
 
     @classmethod
-    def load(cls) -> Config:
+    def load(cls) -> Self:
         """Loads `.env` (if present) into the environment, then validates it.
 
         Returns:
