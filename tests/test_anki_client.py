@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from flashcard_maker import anki_client
+from flashcard_maker import notes
 
 
 def rpc_ok(request, result):
@@ -263,3 +264,136 @@ def test_stale_cursor_mid_iteration_surfaces_as_error():
 
 def test_deck_query_escapes_quotes():
     assert anki_client.deck_query('My "deck"') == '"deck:My \\"deck\\""'
+
+
+def test_create_note_type_payload():
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return rpc_ok(request, {"id": "1"})
+
+    templates = [notes.CardTemplate("T1", "{{A}}", "{{B}}")]
+    with make_client(handler) as client:
+        client.create_note_type("NT", ["A", "B"], templates, "css!")
+    assert seen[0]["method"] == "noteTypes.create"
+    assert seen[0]["params"] == {
+        "name": "NT",
+        "fields": [{"name": "A"}, {"name": "B"}],
+        "templates": [
+            {"name": "T1", "questionHtml": "{{A}}", "answerHtml": "{{B}}"}
+        ],
+        "css": "css!",
+    }
+
+
+def test_note_type_names_and_fields():
+    def handler(request):
+        body = json.loads(request.content)
+        if body["method"] == "noteTypes.list":
+            return rpc_ok(request, [{"id": "1", "name": "Basic"}])
+        assert body["params"] == {"noteType": {"name": "Basic"}}
+        return rpc_ok(
+            request, {"fields": [{"name": "Front"}, {"name": "Back"}]}
+        )
+
+    with make_client(handler) as client:
+        assert client.note_type_names() == ["Basic"]
+        assert client.note_type_field_names("Basic") == ["Front", "Back"]
+
+
+def test_create_notes_batches_atomically_and_returns_ids():
+    batches = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        batches.append(body["params"])
+        items = [
+            {"index": i, "result": {"noteId": str(100 + len(batches) * 10 + i)}}
+            for i, _ in enumerate(body["params"]["notes"])
+        ]
+        return rpc_ok(request, {"items": items})
+
+    new = [notes.NewNote("NT", "D", {"F": str(i)}, ("t",)) for i in range(5)]
+    with make_client(handler) as client:
+        ids = client.create_notes(new, batch_size=2)
+    assert [len(b["notes"]) for b in batches] == [2, 2, 1]
+    assert all(b["atomic"] is True for b in batches)
+    assert batches[0]["notes"][0] == {
+        "noteType": {"name": "NT"},
+        "deck": {"name": "D"},
+        "fields": {"F": "0"},
+        "tags": ["t"],
+    }
+    assert len(ids) == 5 and all(isinstance(i, int) for i in ids)
+
+
+def test_create_notes_raises_on_rejected_note():
+    def handler(request):
+        return rpc_error(request, 1002, "duplicate: 7", "validationFailed")
+
+    new = [notes.NewNote("NT", "D", {"F": "7"})]
+    with (
+        make_client(handler) as client,
+        pytest.raises(anki_client.AnkiConnectError, match="duplicate: 7"),
+    ):
+        client.create_notes(new)
+
+
+def test_create_notes_raises_on_item_error():
+    def handler(request):
+        item = {
+            "index": 0,
+            "error": {
+                "code": 1002,
+                "message": "empty",
+                "data": {"type": "validationFailed"},
+            },
+        }
+        return rpc_ok(request, {"items": [item]})
+
+    with (
+        make_client(handler) as client,
+        pytest.raises(anki_client.AnkiConnectError, match="empty"),
+    ):
+        client.create_notes([notes.NewNote("NT", "D", {"F": ""})])
+
+
+def batch_failure(request):
+    issue = {"type": "duplicate", "message": "dup in batch"}
+    note_error = {
+        "code": 1002,
+        "message": "Invalid note.",
+        "data": {
+            "type": "validationFailed",
+            "details": {"valid": False, "issues": [issue]},
+        },
+    }
+    details = {"items": [{"index": 1, "error": note_error}]}
+    return rpc_error_with_details(request, details)
+
+
+def rpc_error_with_details(request, details):
+    return httpx.Response(
+        200,
+        json={
+            "jsonrpc": "2.0",
+            "id": json.loads(request.content)["id"],
+            "error": {
+                "code": 1002,
+                "message": "Atomic batch validation failed.",
+                "data": {"type": "validationFailed", "details": details},
+            },
+        },
+    )
+
+
+def test_batch_failure_message_names_the_offending_note():
+    with (
+        make_client(batch_failure) as client,
+        pytest.raises(
+            anki_client.AnkiConnectError,
+            match=r"note 1: duplicate \(dup in batch\)",
+        ),
+    ):
+        client.create_notes([notes.NewNote("NT", "D", {"F": "x"})] * 2)

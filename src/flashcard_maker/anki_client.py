@@ -1,6 +1,7 @@
 """Synchronous client for the AnkiConnect v1 JSON-RPC API, built on httpx."""
 
 from collections.abc import Iterator
+from collections.abc import Sequence
 import datetime
 import itertools
 from typing import Any
@@ -14,6 +15,7 @@ API_PATH = "/api/v1"
 # `notes.getMany` and transport batches are capped at 100 items per request
 # (`limits.maxBatchItems` in `api.describe`); one search page feeds one fetch.
 DEFAULT_PAGE_SIZE = 100
+MAX_BATCH = 100
 _NOT_FOUND_CODE = 1001
 
 
@@ -110,6 +112,94 @@ class AnkiClient:
         """Returns the names of all decks."""
         return [deck["name"] for deck in self.call("decks.list")]
 
+    def note_type_names(self) -> list[str]:
+        """Returns the names of all note types."""
+        return [nt["name"] for nt in self.call("noteTypes.list")]
+
+    def note_type_field_names(self, name: str) -> list[str]:
+        """Returns the ordered field names of a note type."""
+        note_type = self.call("noteTypes.get", noteType={"name": name})
+        return [field["name"] for field in note_type["fields"]]
+
+    def create_note_type(
+        self,
+        name: str,
+        field_names: Sequence[str],
+        templates: Sequence[notes.CardTemplate],
+        css: str,
+    ) -> None:
+        """Creates a normal note type.
+
+        Args:
+            name: Name of the new note type.
+            field_names: Ordered field names; the first is the sort field.
+            templates: Card templates, in order.
+            css: Stylesheet shared by all templates.
+        """
+        self.call(
+            "noteTypes.create",
+            name=name,
+            fields=[{"name": field} for field in field_names],
+            templates=[
+                {
+                    "name": t.name,
+                    "questionHtml": t.question_html,
+                    "answerHtml": t.answer_html,
+                }
+                for t in templates
+            ],
+            css=css,
+        )
+
+    def create_deck(self, name: str) -> None:
+        """Creates a deck; a no-op if a deck with this exact name exists."""
+        self.call("decks.create", name=name)
+
+    def create_notes(
+        self, new_notes: Sequence[notes.NewNote], batch_size: int = MAX_BATCH
+    ) -> list[int]:
+        """Creates notes in atomic batches.
+
+        Each batch of at most `batch_size` notes is all-or-nothing: if any note
+        in it is rejected (for example as a duplicate), none of that batch is
+        created and an error is raised. Earlier batches stay created, so a
+        re-run after fixing the problem continues where this one stopped.
+        Anki's own duplicate check applies (same note type, first field).
+
+        Args:
+            new_notes: The notes to create.
+            batch_size: Notes per request; at most 100.
+
+        Returns:
+            The ids of the created notes, in order.
+
+        Raises:
+            AnkiConnectError: If a batch is rejected.
+        """
+        created: list[int] = []
+        for start in range(0, len(new_notes), batch_size):
+            batch = new_notes[start : start + batch_size]
+            result = self.call(
+                "notes.createMany",
+                atomic=True,
+                notes=[
+                    {
+                        "noteType": {"name": n.note_type},
+                        "deck": {"name": n.deck},
+                        "fields": dict(n.fields),
+                        "tags": list(n.tags),
+                    }
+                    for n in batch
+                ],
+            )
+            for item in result["items"]:
+                if "error" in item:
+                    raise AnkiConnectError(
+                        _format_error("notes.createMany", item["error"])
+                    )
+                created.append(int(item["result"]["noteId"]))
+        return created
+
     def iter_notes(
         self, query: str, page_size: int = DEFAULT_PAGE_SIZE
     ) -> Iterator[notes.Note]:
@@ -172,6 +262,23 @@ def _to_note(raw: dict[str, Any]) -> notes.Note:
 
 
 def _format_error(method: str, error: dict[str, Any]) -> str:
-    error_type = error.get("data", {}).get("type")
+    data = error.get("data", {})
+    error_type = data.get("type")
     suffix = f" [{error_type}]" if error_type else ""
+    problems = _batch_problems(data.get("details", {}))
+    if problems:
+        suffix += " " + "; ".join(problems)
     return f"{method}: {error.get('message', 'unknown error')}{suffix}"
+
+
+def _batch_problems(details: dict[str, Any]) -> list[str]:
+    """Summarizes the per-note issues of a failed batch."""
+    problems = []
+    for item in details.get("items", []):
+        issues = item.get("error", {}).get("data", {}).get("details", {})
+        for issue in issues.get("issues", []):
+            problems.append(
+                f"note {item.get('index')}: {issue.get('type')} "
+                f"({issue.get('message')})"
+            )
+    return problems

@@ -21,3 +21,35 @@ class Note:
     tags: tuple[str, ...]
     modified_epoch: int
     fields: Mapping[str, str]
+
+
+@dataclasses.dataclass(frozen=True)
+class NewNote:
+    """A note to be created in Anki.
+
+    Attributes:
+        note_type: Name of the note type.
+        deck: Name of the deck that will hold the note's cards.
+        fields: Field name mapped to its content.
+        tags: Tags to attach.
+    """
+
+    note_type: str
+    deck: str
+    fields: Mapping[str, str]
+    tags: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class CardTemplate:
+    """One card template of a note type.
+
+    Attributes:
+        name: Template name shown in Anki.
+        question_html: Front template.
+        answer_html: Back template.
+    """
+
+    name: str
+    question_html: str
+    answer_html: str

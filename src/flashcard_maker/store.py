@@ -217,6 +217,16 @@ class Store:
         )
         return {row["deck"]: row["n"] for row in rows}
 
+    def normalized_values(self, deck: str, field: str) -> set[str]:
+        """Returns the normalized `field` values of every note in `deck`."""
+        rows = self._conn.execute(
+            "SELECT f.norm FROM note_fields f "
+            "JOIN note_decks d ON d.note_id = f.note_id "
+            "WHERE d.deck = ? AND f.name = ?",
+            (deck, field),
+        )
+        return {row["norm"] for row in rows}
+
     def find_by_normalized(self, field: str, norm: str) -> list[int]:
         """Returns ids of notes whose `field` normalizes to `norm`.
 

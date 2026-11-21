@@ -1,4 +1,4 @@
-"""Command line interface: `flashcard-maker migrate | sync | status`."""
+"""Command line interface for the flashcard maker."""
 
 import argparse
 from collections.abc import Sequence
@@ -9,6 +9,7 @@ from flashcard_maker import config
 from flashcard_maker import schema
 from flashcard_maker import store
 from flashcard_maker import sync
+from flashcard_maker import zahlen
 
 
 def _open_current_store(cfg: config.Config) -> store.Store:
@@ -79,6 +80,54 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_zahlen_preview(args: argparse.Namespace) -> int:
+    cfg = config.Config.load()
+    db = _open_current_store(cfg)
+    try:
+        with anki_client.AnkiClient(
+            cfg.ankiconnect_url, cfg.ankiconnect_timeout_seconds
+        ) as client:
+            print(zahlen.format_plan(zahlen.make_plan(client, db, args.deck)))
+    finally:
+        db.close()
+    return 0
+
+
+def _cmd_zahlen_push(args: argparse.Namespace) -> int:
+    cfg = config.Config.load()
+    db = _open_current_store(cfg)
+    try:
+        with anki_client.AnkiClient(
+            cfg.ankiconnect_url, cfg.ankiconnect_timeout_seconds
+        ) as client:
+            plan = zahlen.make_plan(client, db, args.deck)
+            print(zahlen.format_plan(plan))
+            if not plan.to_create:
+                print("\nNothing to do.")
+                return 0
+            if not args.yes:
+                if not sys.stdin.isatty():
+                    print(
+                        "error: not a terminal; pass --yes to confirm.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if input("\nWrite this to Anki? [y/N] ").strip().lower() != "y":
+                    print("Aborted; nothing written.")
+                    return 1
+            created = zahlen.push(client, plan)
+            sync.sync_decks(client, db, [plan.deck])
+            print(f"Created {len(created)} notes in deck {plan.deck!r}.")
+            print(
+                "Next: in Anki's browser search "
+                f'"deck:{plan.deck}" Sound: , select all, run the HyperTTS '
+                "batch, and the Sound to Digit cards will appear."
+            )
+    finally:
+        db.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Builds the argument parser."""
     parser = argparse.ArgumentParser(
@@ -96,6 +145,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.set_defaults(func=_cmd_sync)
     p_status = sub.add_parser("status", help="Show mirror status")
     p_status.set_defaults(func=_cmd_status)
+    p_zahlen = sub.add_parser("zahlen", help="Build the Zahlen (0-100) deck")
+    zahlen_sub = p_zahlen.add_subparsers(dest="zahlen_command", required=True)
+    for name, func, help_text in (
+        ("preview", _cmd_zahlen_preview, "Show what would be created"),
+        ("push", _cmd_zahlen_push, "Create the missing notes in Anki"),
+    ):
+        p = zahlen_sub.add_parser(name, help=help_text)
+        p.add_argument(
+            "--deck", default=zahlen.DECK_NAME, help="Target deck name"
+        )
+        if name == "push":
+            p.add_argument(
+                "--yes", action="store_true", help="Skip the confirmation"
+            )
+        p.set_defaults(func=func)
     return parser
 
 
@@ -108,6 +172,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         anki_client.AnkiConnectError,
         config.ConfigError,
         store.SchemaVersionError,
+        zahlen.ZahlenError,
     ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
