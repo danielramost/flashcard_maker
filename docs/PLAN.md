@@ -108,8 +108,9 @@ Audio is stored via AnkiConnect `storeMediaFile`; filenames derived from a hash 
 0b. **TTS decision** (DONE) — research in `docs/tts-research.md`; decided to use HyperTTS
    (manual batch generation inside Anki) to keep the project simple. Revisit a
    programmatic provider (Azure first) only if the manual step becomes a burden.
-1. **Zahlen pilot** — number->German converter, `Zahlen` note type + 2 templates,
-   audio generation, dry-run, push, idempotence test.
+1. **Zahlen pilot** (BUILT, verified live in a sandbox deck; real push awaits the user's
+   go-ahead) — number->German converter, `Zahlen` note type + 2 templates, preview/push,
+   idempotence. Audio is added afterwards with HyperTTS (manual).
 2. **Generic bulk import** — CSV/text + dedup report + push, any deck/note type.
 3. **Phrase frames + semantic dedup** — schema, parser, key config, near-dup warnings.
 4. **LLM generation** — prompt -> candidates -> same pipeline (cheap model, batch).
@@ -126,8 +127,16 @@ Audio is stored via AnkiConnect `storeMediaFile`; filenames derived from a hash 
   per-note state: a note "has audio" only if its target field contains a `[sound:hypertts-<sha224>.mp3]`
   tag (hash of text + voice + options, doubling as a file cache in the add-on's user_files).
   Its batch always processes exactly the notes selected and, by default, replaces existing sound
-  tags. So this tool creates notes with an **empty `Sound` field plus a tag (e.g. `needs-audio`)**,
-  and the user selects `tag:needs-audio` (or `Sound:` empty) in the browser and runs the batch.
+  tags. So this tool creates notes with an **empty `Sound` field**; the user searches
+  `"deck:Zahlen" Sound:` (empty field) in Anki's browser, selects all, and runs the HyperTTS
+  batch. No tag is needed. Verified live: with an empty `Sound`, Anki creates only the
+  Digit->Sound card; when `Sound` is filled, the Sound->Digit card is generated automatically
+  in the same deck.
+- Zahlen notes are created through v1 `notes.createMany` in atomic batches of <=100. Anki's own
+  duplicate check (same note type, first field = `Digit`) is a second safety net behind our
+  digit-based dedup, and its per-note failure details are surfaced in the error message.
+- Pushing is always `zahlen preview` (writes nothing), then `zahlen push` (confirmation prompt,
+  or `--yes`). The tool creates the `Zahlen` deck and note type itself.
 - Tense/mood, modal and negation are part of the uniqueness key.
 - Existing notes in `German Active Recall` (and the other test decks) are **ignored**
   by the tool; we start fresh with new decks. The user may delete them. Existing note
