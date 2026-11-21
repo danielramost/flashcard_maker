@@ -32,11 +32,7 @@ API v6) is the source of truth; a local SQLite DB is a rebuildable index + stagi
   1. **Digit -> Sound**: front = digit only; back = audio + German text
      (text is a secondary review aid; audio is the primary target).
   2. **Sound -> Digit**: front = audio only; back = digit (+ German text).
-- Grading for card 2 (undecided, easy to change later because templates can be
-  edited without regenerating notes):
-  - A) self-graded by recall speed (Again/Hard/Good/Easy) — recommended start.
-  - B) "type in the answer" — objective, but typing is slower than recalling and
-    mixes keyboard speed into the grade. Cloze is a poor fit (nothing to hide in text).
+- Grading for both types of card: self-graded by recall speed (Again/Hard/Good/Easy).
 - Dedup key = the integer value. Rerunning must add nothing (idempotent).
 - Number-to-German conversion is deterministic (no LLM), with unit tests for the
   irregulars: 0–20, 21 `einundzwanzig`, 30 `dreißig`, 16 `sechzehn`, 17 `siebzehn`,
@@ -70,8 +66,8 @@ Each phrase is parsed into a structured **frame**, stored in SQLite:
 ## TTS (new research step)
 Goal: pick a provider for German audio for words/numbers and sentences.
 Candidates to evaluate: Azure Neural TTS, Google Cloud TTS, Amazon Polly,
-OpenAI TTS, ElevenLabs, Piper (offline/local), edge-tts (unofficial), HyperTTS
-alternatives inside Anki. (Anthropic has no TTS, so it's a separate vendor.)
+OpenAI TTS, ElevenLabs, Piper (offline/local), edge-tts (unofficial), HyperTTS and other
+alternatives inside Anki, Google Translate. (Anthropic has no TTS, so it's a separate vendor.)
 Criteria: naturalness of German pronunciation (esp. numbers, `ß`, `ch`, final
 devoicing), speaking-rate control, per-character cost / free tier, licensing for
 personal-use flashcards (caching/storing audio), voice consistency across
@@ -94,7 +90,7 @@ Audio is stored via AnkiConnect `storeMediaFile`; filenames derived from a hash 
 - `tts`: provider interface + chosen implementation + media cache.
 - `pipeline`: candidates -> normalize -> parse -> dedup (vs. mirror and vs. batch) -> staged.
 - `cli`: `sync`, `import`, `generate`, `review`, `push`, `status`.
-- Python 3.12, venv/uv, pytest; AnkiConnect mocked in unit tests.
+- Python 3.14, venv/uv, pytest; AnkiConnect mocked in unit tests.
 
 ## Phases
 0. **Scaffold** — pyproject, layout, AnkiConnect client, `sync` into SQLite.
