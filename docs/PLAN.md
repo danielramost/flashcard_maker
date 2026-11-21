@@ -93,7 +93,9 @@ Audio is stored via AnkiConnect `storeMediaFile`; filenames derived from a hash 
 - Python 3.14, venv/uv, pytest; AnkiConnect mocked in unit tests.
 
 ## Phases
-0. **Scaffold** — pyproject, layout, AnkiConnect client, `sync` into SQLite.
+0. **Scaffold** (DONE, pending live check against Anki) — uv project (Python 3.14, src layout),
+   stdlib AnkiConnect client, SQLite mirror of managed decks (`MANAGED_DECKS` env var,
+   default `Zahlen`), `flashcard-maker sync|status` CLI, pytest + ruff.
 0b. **TTS research spike** — shortlist, sample, blind listen, decide.
 1. **Zahlen pilot** — number->German converter, `Zahlen` note type + 2 templates,
    audio generation, dry-run, push, idempotence test.
