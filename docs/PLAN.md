@@ -90,12 +90,21 @@ Audio is stored via AnkiConnect `storeMediaFile`; filenames derived from a hash 
 - `tts`: provider interface + chosen implementation + media cache.
 - `pipeline`: candidates -> normalize -> parse -> dedup (vs. mirror and vs. batch) -> staged.
 - `cli`: `sync`, `import`, `generate`, `review`, `push`, `status`.
-- Python 3.14, venv/uv, pytest; AnkiConnect mocked in unit tests.
+- Python 3.14, uv, pytest; AnkiConnect stubbed in unit tests (httpx `MockTransport`).
+- `schema`: ordered list of migrations (v1 = initial schema); version kept in
+  SQLite `PRAGMA user_version`. New schema = append a migration with only the
+  delta. Opening a `Store` never touches the schema; `flashcard-maker migrate`
+  applies pending migrations, and other commands refuse to run on an outdated DB.
+- `config`: no defaults anywhere; every variable in `.env.example` is required and
+  all problems are reported together.
+- Conventions: Google Python Style Guide (import modules via full package path,
+  never relative imports or individual names; Google docstrings; 80 columns),
+  enforced by ruff. httpx for HTTP (sync for AnkiConnect).
 
 ## Phases
-0. **Scaffold** (DONE, pending live check against Anki) — uv project (Python 3.14, src layout),
-   stdlib AnkiConnect client, SQLite mirror of managed decks (`MANAGED_DECKS` env var,
-   default `Zahlen`), `flashcard-maker sync|status` CLI, pytest + ruff.
+0. **Scaffold** (DONE, verified live against Anki) — uv project (Python 3.14, src layout),
+   stdlib AnkiConnect client, SQLite mirror of managed decks (`MANAGED_DECKS` env var),
+   `flashcard-maker migrate|sync|status` CLI, constant-memory streaming sync, pytest + ruff.
 0b. **TTS research spike** — shortlist, sample, blind listen, decide.
 1. **Zahlen pilot** — number->German converter, `Zahlen` note type + 2 templates,
    audio generation, dry-run, push, idempotence test.

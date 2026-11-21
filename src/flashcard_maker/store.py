@@ -1,137 +1,229 @@
-"""SQLite mirror of the Anki notes we manage. Anki is the source of truth; this is rebuildable."""
+"""SQLite mirror of the Anki notes we manage.
 
-from __future__ import annotations
-
-import json
-import sqlite3
-from collections.abc import Iterable
-from contextlib import closing
-from pathlib import Path
-from typing import Any
-
-SCHEMA_VERSION = 1
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-
-CREATE TABLE IF NOT EXISTS notes (
-    note_id   INTEGER PRIMARY KEY,
-    model     TEXT NOT NULL,
-    tags      TEXT NOT NULL,          -- JSON array
-    mod       INTEGER NOT NULL,       -- Anki modification time (epoch seconds)
-    synced_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS note_decks (
-    note_id INTEGER NOT NULL REFERENCES notes(note_id) ON DELETE CASCADE,
-    deck    TEXT NOT NULL,            -- the managed deck this note was found in
-    PRIMARY KEY (note_id, deck)
-);
-
-CREATE TABLE IF NOT EXISTS note_fields (
-    note_id INTEGER NOT NULL REFERENCES notes(note_id) ON DELETE CASCADE,
-    name    TEXT NOT NULL,
-    value   TEXT NOT NULL,            -- raw field content
-    norm    TEXT NOT NULL,            -- normalized text (see normalize.py)
-    PRIMARY KEY (note_id, name)
-);
-CREATE INDEX IF NOT EXISTS idx_note_fields_norm ON note_fields(name, norm);
-CREATE INDEX IF NOT EXISTS idx_note_decks_deck ON note_decks(deck);
+Anki is the source of truth; this database is a rebuildable index. The schema
+itself lives in `schema.py`; this module only applies it and reads/writes data.
 """
+
+from collections.abc import Callable
+from collections.abc import Iterable
+from collections.abc import Iterator
+import contextlib
+import json
+import pathlib
+import sqlite3
+from typing import Any
+import uuid
+
+from flashcard_maker import schema
+
+
+class SchemaVersionError(RuntimeError):
+    """The database schema version does not match what this code expects."""
 
 
 class Store:
-    def __init__(self, path: Path | str) -> None:
-        self.path = Path(path)
+    """A connection to the local database.
+
+    Opening a store has no side effects on the schema. Call `migrate` to
+    create or upgrade it; `ensure_schema_current` verifies it is up to date.
+    """
+
+    def __init__(self, path: pathlib.Path | str) -> None:
+        """Opens (creating the file if needed) the database at `path`.
+
+        Args:
+            path: Database file path, or `:memory:`.
+        """
         if str(path) != ":memory:":
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(path))
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.executescript(SCHEMA)
-        self.conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
-            (str(SCHEMA_VERSION),),
-        )
-        self.conn.commit()
+            pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+        # Autocommit mode: transactions are managed explicitly (see
+        # `_transaction`), which also makes DDL transactional.
+        self._conn = sqlite3.connect(str(path), isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
 
     def close(self) -> None:
-        self.conn.close()
+        """Closes the connection."""
+        self._conn.close()
 
-    # --- sync ---------------------------------------------------------
+    @contextlib.contextmanager
+    def _transaction(self) -> Iterator[None]:
+        self._conn.execute("BEGIN")
+        try:
+            yield
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
+
+    # --- schema versioning ---------------------------------------------
+
+    def schema_version(self) -> int:
+        """Returns the database's current schema version (0 if empty)."""
+        return self._conn.execute("PRAGMA user_version").fetchone()[0]
+
+    def migrate(self) -> tuple[int, int]:
+        """Applies pending migrations, each in its own transaction.
+
+        Returns:
+            A `(from_version, to_version)` pair; equal if already current.
+
+        Raises:
+            SchemaVersionError: If the database is newer than this code.
+        """
+        start = self.schema_version()
+        latest = schema.latest_version()
+        if start > latest:
+            raise SchemaVersionError(
+                f"Database schema is version {start} but this code only "
+                f"knows up to {latest}. Update the tool."
+            )
+        for version in range(start + 1, latest + 1):
+            with self._transaction():
+                for statement in schema.MIGRATIONS[version - 1]:
+                    self._conn.execute(statement)
+                # PRAGMA does not accept bound parameters; `version` is an int.
+                self._conn.execute(f"PRAGMA user_version = {int(version)}")
+        return start, latest
+
+    def ensure_schema_current(self) -> None:
+        """Raises unless the schema is exactly the latest version.
+
+        Raises:
+            SchemaVersionError: If the database needs migrating, or is newer
+                than this code.
+        """
+        current = self.schema_version()
+        latest = schema.latest_version()
+        if current < latest:
+            raise SchemaVersionError(
+                f"Database schema is version {current}, expected {latest}. "
+                "Run `flashcard-maker migrate`."
+            )
+        if current > latest:
+            raise SchemaVersionError(
+                f"Database schema is version {current} but this code only "
+                f"knows up to {latest}. Update the tool."
+            )
+
+    # --- sync ----------------------------------------------------------
 
     def replace_deck(
         self,
         deck: str,
         notes: Iterable[dict[str, Any]],
-        normalize,
+        normalizer: Callable[[str], str],
         synced_at: str,
     ) -> tuple[int, int]:
-        """Make the mirror of `deck` match `notes` (AnkiConnect notesInfo dicts).
+        """Makes the mirror of `deck` match `notes`, in constant memory.
 
-        Returns (upserted, removed). Notes that left the deck are unlinked from it, and
-        deleted entirely once no managed deck contains them.
+        `notes` is consumed one note at a time, so it may be a generator over
+        an arbitrarily large deck. Staleness is detected without remembering
+        ids: every note seen is stamped with a fresh run id, and afterwards
+        any link to `deck` carrying a different id is removed. The whole
+        operation is one transaction, so a failure leaves the mirror unchanged.
+
+        Args:
+            deck: The managed deck being mirrored.
+            notes: AnkiConnect `notesInfo` dicts for every note in the deck.
+            normalizer: Function producing the normalized form of a field.
+            synced_at: Timestamp recorded on each upserted note.
+
+        Returns:
+            A `(upserted, removed)` pair of counts. `removed` counts notes
+            that left `deck`.
         """
-        notes = list(notes)
-        seen = {n["noteId"] for n in notes}
-        with self.conn:
-            for n in notes:
-                self.conn.execute(
-                    "INSERT INTO notes(note_id, model, tags, mod, synced_at) VALUES (?,?,?,?,?) "
-                    "ON CONFLICT(note_id) DO UPDATE SET model=excluded.model, tags=excluded.tags, "
-                    "mod=excluded.mod, synced_at=excluded.synced_at",
-                    (n["noteId"], n["modelName"], json.dumps(n["tags"]), n["mod"], synced_at),
-                )
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO note_decks(note_id, deck) VALUES (?,?)",
-                    (n["noteId"], deck),
-                )
-                self.conn.execute("DELETE FROM note_fields WHERE note_id = ?", (n["noteId"],))
-                self.conn.executemany(
-                    "INSERT INTO note_fields(note_id, name, value, norm) VALUES (?,?,?,?)",
-                    [
-                        (n["noteId"], name, f["value"], normalize(f["value"]))
-                        for name, f in n["fields"].items()
-                    ],
-                )
-            stale = [
-                r["note_id"]
-                for r in self.conn.execute("SELECT note_id FROM note_decks WHERE deck = ?", (deck,))
-                if r["note_id"] not in seen
-            ]
-            self.conn.executemany(
-                "DELETE FROM note_decks WHERE note_id = ? AND deck = ?", [(i, deck) for i in stale]
+        run_id = uuid.uuid4().hex
+        upserted = 0
+        with self._transaction():
+            for note in notes:
+                self._upsert_note(deck, note, normalizer, synced_at, run_id)
+                upserted += 1
+            removed = self._conn.execute(
+                "DELETE FROM note_decks WHERE deck = ? AND last_seen <> ?",
+                (deck, run_id),
+            ).rowcount
+            self._conn.execute(
+                "DELETE FROM notes "
+                "WHERE note_id NOT IN (SELECT note_id FROM note_decks)"
             )
-            self.conn.execute(
-                "DELETE FROM notes WHERE note_id NOT IN (SELECT note_id FROM note_decks)"
-            )
-        return len(notes), len(stale)
+        return upserted, removed
+
+    def _upsert_note(
+        self,
+        deck: str,
+        note: dict[str, Any],
+        normalizer: Callable[[str], str],
+        synced_at: str,
+        run_id: str,
+    ) -> None:
+        note_id = note["noteId"]
+        self._conn.execute(
+            "INSERT INTO notes(note_id, model, tags, mod, synced_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(note_id) DO UPDATE SET model = excluded.model, "
+            "tags = excluded.tags, mod = excluded.mod, "
+            "synced_at = excluded.synced_at",
+            (
+                note_id,
+                note["modelName"],
+                json.dumps(note["tags"]),
+                note["mod"],
+                synced_at,
+            ),
+        )
+        self._conn.execute(
+            "INSERT INTO note_decks(note_id, deck, last_seen) "
+            "VALUES (?, ?, ?) "
+            "ON CONFLICT(note_id, deck) DO UPDATE SET "
+            "last_seen = excluded.last_seen",
+            (note_id, deck, run_id),
+        )
+        self._conn.execute(
+            "DELETE FROM note_fields WHERE note_id = ?", (note_id,)
+        )
+        self._conn.executemany(
+            "INSERT INTO note_fields(note_id, name, value, norm) "
+            "VALUES (?, ?, ?, ?)",
+            [
+                (note_id, name, field["value"], normalizer(field["value"]))
+                for name, field in note["fields"].items()
+            ],
+        )
 
     def set_meta(self, key: str, value: str) -> None:
-        with self.conn:
-            self.conn.execute(
-                "INSERT INTO meta(key, value) VALUES (?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        """Stores a key/value pair in the `meta` table."""
+        with self._transaction():
+            self._conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, value),
             )
 
-    # --- queries ------------------------------------------------------
+    # --- queries -------------------------------------------------------
 
     def get_meta(self, key: str) -> str | None:
-        row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        """Returns a `meta` value, or None if unset."""
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (key,)
+        ).fetchone()
         return row["value"] if row else None
 
     def deck_counts(self) -> dict[str, int]:
-        rows = self.conn.execute(
-            "SELECT deck, COUNT(*) AS n FROM note_decks GROUP BY deck ORDER BY deck"
+        """Returns the number of mirrored notes per deck."""
+        rows = self._conn.execute(
+            "SELECT deck, COUNT(*) AS n FROM note_decks "
+            "GROUP BY deck ORDER BY deck"
         )
-        return {r["deck"]: r["n"] for r in rows}
+        return {row["deck"]: row["n"] for row in rows}
 
     def find_by_normalized(self, field: str, norm: str) -> list[int]:
-        """Note ids whose `field` normalizes to `norm` (exact-duplicate pre-filter)."""
-        with closing(
-            self.conn.execute(
-                "SELECT note_id FROM note_fields WHERE name = ? AND norm = ?", (field, norm)
-            )
-        ) as cur:
-            return [r["note_id"] for r in cur]
+        """Returns ids of notes whose `field` normalizes to `norm`.
+
+        This is the exact-duplicate pre-filter.
+        """
+        rows = self._conn.execute(
+            "SELECT note_id FROM note_fields WHERE name = ? AND norm = ?",
+            (field, norm),
+        ).fetchall()
+        return [row["note_id"] for row in rows]

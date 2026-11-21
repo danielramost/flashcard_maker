@@ -3,8 +3,6 @@
 This is the cheap first filter; semantic (frame based) matching comes later.
 """
 
-from __future__ import annotations
-
 import re
 import unicodedata
 
@@ -18,7 +16,8 @@ _SPACES = re.compile(r"\s+")
 def normalize(text: str) -> str:
     """Lowercase, strip HTML/audio tags/punctuation, collapse whitespace.
 
-    Umlauts are preserved (`schon` and `schön` are different words); `ß` folds to `ss`.
+    Umlauts are preserved (`schon` and `schön` are different words); `ß`
+    folds to `ss`.
     """
     text = _SOUND.sub(" ", text)
     text = _HTML.sub(" ", text)
