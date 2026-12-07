@@ -3,7 +3,7 @@
 ## Goal
 CLI tool to bulk-create German Anki cards without (semantic) duplicates, and later
 to suggest new cards at the learner's level. Anki (via AnkiConnect, `localhost:8765`,
-API v6) is the source of truth; a local SQLite DB is a rebuildable index + staging area.
+v1 JSON-RPC API) is the source of truth; a local SQLite DB is a rebuildable index + staging area.
 
 ## Findings about the current collection
 - Decks: `Default`, `German Active Recall`, `German Playlist`.
